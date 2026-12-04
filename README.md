@@ -1,6 +1,125 @@
 # Projet_No_SQL_API_Kafka_Massi_Lili
-Projet réalisé pour Master Jumeaux Numérique 2026 : Pour finaliter de récupérer et d'historiser les données récupérés d'une API public et gratuite !
 
-OpenAq qualité de l'air mondial (openaq.org):
+Projet réalisé dans le cadre du Master Jumeaux Numériques 2026-2027.
 
-Séries temporelles massives (capteurs) Cassandra Écritures massives, une table par requête
+L'objectif est de récupérer, historiser et exploiter les données d'une API publique à travers un pipeline de données combinant traitement par lots et traitement en quasi temps réel.
+
+## API utilisée : OpenAQ
+
+https://openaq.org/
+
+https://api.openaq.org/docs
+
+OpenAQ fournit des données sur la qualité de l'air dans le monde.
+
+Pour notre projet, nous utilisons les mesures de particules PM10 et PM2.5 provenant des stations de Roubaix et Wattignies.
+
+L'API v3 nécessite une clé gratuite. La fréquence réelle de mise à jour dépend des capteurs et des fournisseurs de données.
+
+## Technologies utilisées
+
+- Python : extraction et traitement des données.
+- PostgreSQL : stockage des données nettoyées.
+- JSON Lines : conservation des données brutes.
+- Docker : conteneurisation du projet.
+- Kafka : traitement des flux de données.
+- Redis : stockage des indicateurs en quasi temps réel.
+- Streamlit : visualisation des données.
+
+Kafka, Redis et Streamlit restent à intégrer.
+
+## Traitement par lots (Batch)
+
+Le traitement par lots permet de récupérer un historique de mesures depuis OpenAQ, de nettoyer les données et de les enregistrer dans PostgreSQL.
+
+Les fonctionnalités réalisées sont :
+
+- Récupération d'au moins 30 jours d'historique.
+- Conservation des données brutes au format JSON Lines.
+- Nettoyage des valeurs, des types et des unités.
+- Conversion des dates en UTC.
+- Chargement idempotent avec ON CONFLICT DO NOTHING.
+- Chargement incrémental avec reprise au dernier horodatage.
+- Gestion des données invalides dans une table de rejets.
+- Automatisation du traitement avec Docker.
+
+## Capteurs utilisés
+
+| Station | Polluant | Identifiant | Nombre de mesures |
+|---|---|---:|---:|
+| Roubaix | PM10 | 7941 | 697 |
+| Roubaix | PM2.5 | 7944 | 697 |
+| Wattignies | PM10 | 13931342 | 700 |
+| Wattignies | PM2.5 | 13931336 | 700 |
+| **Total** | | | **2794** |
+
+L'historique couvre une période de 30 jours et 23 heures, du 23 octobre au 23 novembre 2026.
+
+## Modélisation PostgreSQL
+
+Trois tables sont utilisées :
+
+- mesures : stockage des mesures nettoyées.
+- rejets : stockage des données invalides et de la raison du rejet.
+- suivi_batch : stockage du dernier horodatage chargé pour chaque capteur.
+
+La clé naturelle d'une mesure est composée de sensor_id et horodatage. Elle permet d'éviter les doublons lors des différents chargements.
+
+Le chargement incrémental utilise un chevauchement de 24 heures pour récupérer certaines mesures arrivées tardivement.
+
+## Organisation des fichiers
+
+- extraction.py : recherche des stations et des capteurs.
+- verification.py : vérification des dates de disponibilité des capteurs.
+- historique.py : récupération de l'historique OpenAQ.
+- chargement.py : nettoyage et insertion dans PostgreSQL.
+- batch.py : automatisation de l'extraction et du chargement.
+- init.sql : création des tables PostgreSQL.
+- data/raw : stockage des données brutes.
+- data/simulation : historique utilisé pour la simulation.
+- Dockerfile : configuration du conteneur Python.
+- docker-compose.yml : démarrage des services.
+- requirements.txt : dépendances Python.
+
+## Installation et lancement
+
+Prérequis : Git et Docker Desktop.
+
+Copier le fichier .env.example en .env, puis renseigner les variables nécessaires, notamment le mot de passe PostgreSQL et la clé OpenAQ pour le mode live.
+Si problème autorisation:
+`$env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User") `
+
+
+Lancer le projet :
+
+`docker compose up --build -d`
+
+Afficher les logs du traitement par lots :
+
+`docker compose logs -f batch`
+
+Relancer le traitement :
+
+`docker compose run --rm batch`
+
+Accéder à PostgreSQL :
+
+`docker compose exec postgres psql -U postgres -d openaq`
+
+## Tests réalisés
+
+- Insertion de 2794 mesures dans PostgreSQL.
+- Vérification de l'absence de doublons après plusieurs chargements.
+- Vérification du chargement incrémental.
+- Vérification de la durée de l'historique.
+- Rejet volontaire d'une mesure négative.
+- Exécution automatique du traitement par lots avec Docker.
+
+## Répartition du travail
+
+- Lilian : traitement par lots, extraction OpenAQ, nettoyage, PostgreSQL, gestion des rejets et conteneurisation du batch.
+- Massi : traitement des flux et intégration des autres services, répartition à compléter selon l'avancement du projet.
+
+## Utilisation de l'intelligence artificielle
+
+ChatGPT a été utilisé pour accompagner le développement des scripts Python, la configuration Docker, la résolution des erreurs et la rédaction de la documentation.
