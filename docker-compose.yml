@@ -1,0 +1,42 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: openaq_postgres
+
+    environment:
+      POSTGRES_DB: openaq
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+    ports:
+      - "5432:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d openaq"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  batch:
+    build: .
+    container_name: openaq_batch
+
+    env_file:
+      - .env
+
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+
+    volumes:
+      - ./data:/app/data
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
