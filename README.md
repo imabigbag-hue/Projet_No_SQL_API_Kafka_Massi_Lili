@@ -123,7 +123,7 @@ Accéder à PostgreSQL :
 
 - `python .\consummer.py`
   
-- - `python .\producer.py --simulation`
+- `python .\producer.py --simulation`
 
 ## Vérifier les indicateurs temps réel dans redis 
 
