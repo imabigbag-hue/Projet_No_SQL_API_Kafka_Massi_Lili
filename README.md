@@ -43,6 +43,17 @@ Les fonctionnalités réalisées sont :
 - Gestion des données invalides dans une table de rejets.
 - Automatisation du traitement avec Docker.
 
+## Traitement des flux en quasi temps réel (Kafka & Redis)
+
+Le pipeline streaming ingère les mesures en continu, soit via l'API live, soit en simulation depuis ./data/simulation. Il les valide et les rend disponibles tout de suite.
+
+- Publication des événements capteurs sur le topic Kafka openaq.mesures (producer.py).
+- Consommation par lots, avec validation des offsets une fois les données persistées (consummer.py).
+- Filtrage des capteurs et des polluants autorisés (PM10, PM2.5), normalisation des dates en UTC, conversion des unités (mg/m³ vers µg/m³).
+- Insertion idempotente dans PostgreSQL (ON CONFLICT DO NOTHING) et mise à jour de suivi_batch.
+- Les données invalides partent vers la table PostgreSQL rejets et le topic Kafka openaq.rejets.
+- Mise à jour quasi temps réel des indicateurs par capteur dans Redis 
+
 ## Capteurs utilisés
 
 | Station | Polluant | Identifiant | Nombre de mesures |
@@ -80,6 +91,8 @@ Le chargement incrémental utilise un chevauchement de 24 heures pour récupére
 - Dockerfile : configuration du conteneur Python.
 - docker-compose.yml : démarrage des services.
 - requirements.txt : dépendances Python.
+- producer.py : producteur Kafka pour OpenAQ.
+- consummer.py : consomme Kafka et écrit vers PostgreSQL et Redis, avec gestion des rejets.
 
 ## Installation et lancement
 
@@ -106,6 +119,18 @@ Accéder à PostgreSQL :
 
 `docker compose exec postgres psql -U postgres -d openaq`
 
+## Lancer le flux temps réel
+
+- `python .\consummer.py`
+  
+- `python .\producer.py`
+
+## Vérifier les indicateurs temps réel dans redis 
+
+- `docker exec openaq_redis redis-cli KEYS "openaq:dernier:capteur:*"`
+
+- `docker exec openaq_redis redis-cli GET "openaq:dernier:capteur:7941"`
+
 ## Tests réalisés
 
 - Insertion de 2794 mesures dans PostgreSQL.
@@ -115,10 +140,18 @@ Accéder à PostgreSQL :
 - Rejet volontaire d'une mesure négative.
 - Exécution automatique du traitement par lots avec Docker.
 
+## Tests réalisés temps réel 
+
+- Ingestion et publication Kafka, en live comme en simulation (producer.py).
+- Conversion d'unité validée automatiquement : 0.025 mg/m³ devient 25.0 µg/m³ sur le capteur 7941.
+- Rejeu de messages Kafka : aucun doublon constaté.
+- Les anomalies partent dans rejets et sur le topic openaq.rejets (capteur inconnu 999999, valeur négative -5.0).
+- Les clés Redis openaq:dernier:capteur:<id> sont mises à jour en temps réel.
+
 ## Répartition du travail
 
 - Lilian : traitement par lots, extraction OpenAQ, nettoyage, PostgreSQL, gestion des rejets et conteneurisation du batch.
-- Massi : traitement des flux et intégration des autres services, répartition à compléter selon l'avancement du projet.
+- Massinissa : traitement des flux en quasi temps réel avec Kafka et Redis (producteur, consommateur, validation/conversion des données, gestion des rejets et mise à jour du cache).
 
 ## Utilisation de l'intelligence artificielle
 
