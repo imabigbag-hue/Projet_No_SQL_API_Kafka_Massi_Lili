@@ -26,7 +26,7 @@ L'API v3 nécessite une clé gratuite. La fréquence réelle de mise à jour dé
 - Redis : stockage des indicateurs en quasi temps réel.
 - Streamlit : visualisation des données.
 
-Kafka, Redis et Streamlit restent à intégrer.
+Streamlit restent à intégrer.
 
 ## Traitement par lots (Batch)
 
@@ -45,14 +45,14 @@ Les fonctionnalités réalisées sont :
 
 ## Traitement des flux en quasi temps réel (Kafka & Redis)
 
-Le pipeline streaming ingère les mesures en continu, soit via l'API live, soit en simulation depuis ./data/simulation. Il les valide et les rend disponibles tout de suite.
+Le pipeline streaming ingère les mesures en continu, en simulation depuis ./data/simulation (ou via l'API live si elle est configurée). Chaque mesure est validée puis rendue disponible immédiatement.
 
 - Publication des événements capteurs sur le topic Kafka openaq.mesures (producer.py).
-- Consommation par lots, avec validation des offsets une fois les données persistées (consummer.py).
+- Consommation par lots. Les offsets ne sont validés qu'une fois les données persistées (consummer.py).
 - Filtrage des capteurs et des polluants autorisés (PM10, PM2.5), normalisation des dates en UTC, conversion des unités (mg/m³ vers µg/m³).
 - Insertion idempotente dans PostgreSQL (ON CONFLICT DO NOTHING) et mise à jour de suivi_batch.
 - Les données invalides partent vers la table PostgreSQL rejets et le topic Kafka openaq.rejets.
-- Mise à jour quasi temps réel des indicateurs par capteur dans Redis 
+- Les indicateurs par capteur sont mis à jour quasi temps réel dans Redis
 
 ## Capteurs utilisés
 
@@ -123,7 +123,7 @@ Accéder à PostgreSQL :
 
 - `python .\consummer.py`
   
-- `python .\producer.py`
+- - `python .\producer.py --simulation`
 
 ## Vérifier les indicateurs temps réel dans redis 
 
