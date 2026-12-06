@@ -26,8 +26,6 @@ L'API v3 nécessite une clé gratuite. La fréquence réelle de mise à jour dé
 - Redis : stockage des indicateurs en quasi temps réel.
 - Streamlit : visualisation des données.
 
-Streamlit restent à intégrer.
-
 ## Traitement par lots (Batch)
 
 Le traitement par lots permet de récupérer un historique de mesures depuis OpenAQ, de nettoyer les données et de les enregistrer dans PostgreSQL.
@@ -43,16 +41,25 @@ Les fonctionnalités réalisées sont :
 - Gestion des données invalides dans une table de rejets.
 - Automatisation du traitement avec Docker.
 
-## Traitement des flux en quasi temps réel (Kafka & Redis)
+## Traitement streaming
 
-Le pipeline streaming ingère les mesures en continu, en simulation depuis ./data/simulation (ou via l'API live si elle est configurée). Chaque mesure est validée puis rendue disponible immédiatement.
+Le Streaming simule l'arrivée progressive de mesures et les transmet via Kafka.
 
-- Publication des événements capteurs sur le topic Kafka openaq.mesures (producer.py).
-- Consommation par lots. Les offsets ne sont validés qu'une fois les données persistées (consummer.py).
-- Filtrage des capteurs et des polluants autorisés (PM10, PM2.5), normalisation des dates en UTC, conversion des unités (mg/m³ vers µg/m³).
-- Insertion idempotente dans PostgreSQL (ON CONFLICT DO NOTHING) et mise à jour de suivi_batch.
-- Les données invalides partent vers la table PostgreSQL rejets et le topic Kafka openaq.rejets.
-- Les indicateurs par capteur sont mis à jour quasi temps réel dans Redis
+Concrètement :
+
+- Le Producer lit les fichiers JSONL de data/simulation.
+- Il déduit le capteur du nom du fichier.
+- Il vérifie la structure des données et prépare les messages.
+- Il publie les mesures dans le topic Kafka openaq.mesures.
+- Les messages invalides partent dans openaq.rejets.
+
+Côté Consumer :
+
+- Il récupère les messages depuis Kafka.
+- Il valide les données et les enregistre dans PostgreSQL.
+- Il met à jour Redis avec la dernière mesure connue de chaque capteur.
+
+Les données se consultent ensuite dans Streamlit. Le Consumer travaille avec un groupe Kafka et valide les offsets après l'enregistrement. Les insertions PostgreSQL sont idempotentes, ce qui limite les doublons lors des rejeux.
 
 ## Capteurs utilisés
 
@@ -78,6 +85,32 @@ La clé naturelle d'une mesure est composée de sensor_id et horodatage. Elle pe
 
 Le chargement incrémental utilise un chevauchement de 24 heures pour récupérer certaines mesures arrivées tardivement.
 
+## Stockage Redis
+
+Redis conserve une représentation de la dernière mesure connue pour chaque capteur.
+
+Les clés utilisées suivent la structure :
+
+openaq:dernier:capteur:<sensor_id>
+
+Exemple :
+
+openaq:dernier:capteur:7941
+
+Les valeurs sont stockées au format JSON et comprennent notamment l'identifiant du capteur, la station, le polluant, l'horodatage, la valeur et l'unité.
+
+## Visualisation avec Streamlit
+
+L'application Streamlit propose deux vues complémentaires :
+
+Historique PostgreSQL : consultation des mesures historiques, filtres et graphiques.
+
+Temps réel Redis : consultation des dernières mesures enregistrées pour chaque capteur.
+
+L'application est accessible à l'adresse :
+
+http://localhost:8501
+
 ## Organisation des fichiers
 
 - extraction.py : recherche des stations et des capteurs.
@@ -91,8 +124,9 @@ Le chargement incrémental utilise un chevauchement de 24 heures pour récupére
 - Dockerfile : configuration du conteneur Python.
 - docker-compose.yml : démarrage des services.
 - requirements.txt : dépendances Python.
-- producer.py : producteur Kafka pour OpenAQ.
-- consummer.py : consomme Kafka et écrit vers PostgreSQL et Redis, avec gestion des rejets.
+- producer.py : lecture des fichiers de simulation et publication dans Kafka.
+- consummer.py : consommation des messages Kafka, validation et stockage.
+- app.py : application de visualisation Streamlit.
 
 ## Installation et lancement
 
@@ -119,18 +153,69 @@ Accéder à PostgreSQL :
 
 `docker compose exec postgres psql -U postgres -d openaq`
 
-## Lancer le flux temps réel
+### Lancement du Streaming
 
-- `python .\consummer.py`
-  
-- `python .\producer.py --simulation`
+Le lancement du Streaming nécessite que Docker Desktop soit démarré et que le fichier `.env` soit configuré.
 
-## Vérifier les indicateurs temps réel dans redis 
+**1. Démarrer les services nécessaires**
 
-- `docker exec openaq_redis redis-cli KEYS "openaq:dernier:capteur:*"`
+```powershell
+docker compose up -d postgres redis kafka
+```
 
-- `docker exec openaq_redis redis-cli GET "openaq:dernier:capteur:7941"`
+**2. Démarrer le Consumer Kafka**
 
+```powershell
+docker compose up -d consumer
+```
+
+Le Consumer écoute le topic `openaq.mesures` et traite les messages reçus.
+
+**3. Lancer le Producer**
+
+Pour envoyer les fichiers JSONL de simulation vers Kafka :
+
+```powershell
+docker compose up producer
+```
+
+Le Producer lit les fichiers du dossier `data/simulation` et publie les mesures dans Kafka.
+
+**4. Vérifier les logs du Consumer**
+
+```powershell
+docker compose logs -f consumer
+```
+
+**5. Démarrer le tableau de bord Streamlit**
+
+```powershell
+docker compose up -d streamlit
+```
+
+Accéder à l'application :
+
+http://localhost:8501
+
+**6. Vérifier les données dans PostgreSQL**
+
+```powershell
+docker compose exec postgres psql -U postgres -d openaq -c "SELECT sensor_id, COUNT(*) FROM mesures GROUP BY sensor_id ORDER BY sensor_id;"
+```
+
+**7. Vérifier les clés Redis**
+
+```powershell
+docker compose exec redis redis-cli KEYS "openaq:dernier:capteur:*"
+```
+
+**8. Arrêter les services**
+
+```powershell
+docker compose down
+```
+
+Les données stockées dans les volumes Docker sont conservées après l'arrêt des conteneurs.
 ## Tests réalisés
 
 - Insertion de 2794 mesures dans PostgreSQL.
@@ -140,18 +225,21 @@ Accéder à PostgreSQL :
 - Rejet volontaire d'une mesure négative.
 - Exécution automatique du traitement par lots avec Docker.
 
-## Tests réalisés temps réel 
+### Tests Streaming
 
-- Ingestion et publication Kafka, en live comme en simulation (producer.py).
-- Conversion d'unité validée automatiquement : 0.025 mg/m³ devient 25.0 µg/m³ sur le capteur 7941.
-- Rejeu de messages Kafka : aucun doublon constaté.
-- Les anomalies partent dans rejets et sur le topic openaq.rejets (capteur inconnu 999999, valeur négative -5.0).
-- Les clés Redis openaq:dernier:capteur:<id> sont mises à jour en temps réel.
+- Envoi de 2 794 messages depuis les fichiers JSONL de simulation.
+- Vérification de l'absence de rejets lors du test du Producer.
+- Consommation des messages avec Kafka.
+- Insertion de 2 794 mesures dans PostgreSQL.
+- Vérification des quatre clés capteurs dans Redis.
+- Vérification de l'affichage des données dans Streamlit.
+  
+Les tests ont tourné en mode simulation sur 2 794 messages JSONL. Les messages sont passés par Kafka, puis ont été enregistrés dans PostgreSQL et Redis. Vérification finale dans le tableau de bord Streamlit. Le test du Producer n'a produit aucun rejet.
 
 ## Répartition du travail
 
 - Lilian : traitement par lots, extraction OpenAQ, nettoyage, PostgreSQL, gestion des rejets et conteneurisation du batch.
-- Massinissa : traitement des flux en quasi temps réel avec Kafka et Redis (producteur, consommateur, validation/conversion des données, gestion des rejets et mise à jour du cache).
+- Massinissa : développement du Producer et du Consumer Kafka, intégration de Redis, configuration du Streaming avec Docker Compose et développement du tableau de bord Streamlit.
 
 ## Utilisation de l'intelligence artificielle
 
