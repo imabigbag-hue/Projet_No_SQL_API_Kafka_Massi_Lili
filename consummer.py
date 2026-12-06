@@ -1,18 +1,20 @@
-﻿import hashlib
+﻿
+import hashlib
 import json
 import math
 import os
 import signal
-import subprocess
 from datetime import datetime, timezone
 from typing import Any
 
+import psycopg2
+import redis
 from dotenv import load_dotenv
 from kafka import KafkaConsumer, KafkaProducer
-import redis
+from psycopg2.extras import Json
 
 
-STATIONS: dict[int, str] = {
+STATIONS = {
     7941: "Roubaix",
     7944: "Roubaix",
     13931342: "Wattignies",
@@ -22,137 +24,286 @@ STATIONS: dict[int, str] = {
 running = True
 
 
+# --------------------------------------------------
+# 1. ARRET PROPRE
+# --------------------------------------------------
+
 def handle_stop(signum: int, frame: Any) -> None:
     global running
     running = False
 
 
-def get_redis_client() -> redis.Redis:
-    return redis.Redis(
+# --------------------------------------------------
+# 2. CONNEXION AUX SERVICES
+# --------------------------------------------------
+
+def creer_connexion_postgres():
+    return psycopg2.connect(
+        host=os.getenv("POSTGRES_HOST", "localhost"),
+        port=int(os.getenv("POSTGRES_PORT", "5432")),
+        database=os.getenv("POSTGRES_DB", "openaq"),
+        user=os.getenv("POSTGRES_USER", "postgres"),
+        password=os.environ["POSTGRES_PASSWORD"],
+    )
+
+
+def creer_client_redis():
+    client = redis.Redis(
         host=os.getenv("REDIS_HOST", "localhost"),
         port=int(os.getenv("REDIS_PORT", "6379")),
         decode_responses=True,
     )
+    client.ping()
+    return client
 
 
-def normalize_unit(raw_unit: str | None) -> str | None:
-    if not raw_unit:
+# --------------------------------------------------
+# 3. NORMALISATION DES UNITES
+# --------------------------------------------------
+
+def normaliser_unite(unite):
+    if not isinstance(unite, str):
         return None
-    cleaned = raw_unit.strip()
-    if cleaned in {"mg/m3", "mg/m³", "mg/mÂ³"}:
-        return "mg/m³"
-    cleaned_ug = (
-        cleaned.replace("Î¼", "µ")
-        .replace("Âµ", "µ")
-        .replace("Â³", "³")
+
+    unite = (
+        unite.strip()
+        .replace("μ", "µ")
+        .replace("Â", "")
     )
-    if cleaned_ug in {"µg/m³", "ug/m³", "ug/m3", "µg/m3"}:
+
+    if unite in ("mg/m3", "mg/m³"):
+        return "mg/m³"
+
+    if unite in ("µg/m3", "ug/m3", "µg/m³", "ug/m³"):
         return "µg/m³"
+
     return None
 
 
-def nettoyer_message(msg: dict[str, Any]) -> tuple[datetime, str, float, str]:
-    raw = msg.get("raw") if isinstance(msg.get("raw"), dict) else msg
+# --------------------------------------------------
+# 4. VALIDATION D'UNE MESURE
+# --------------------------------------------------
 
-    valeur = float(raw["value"])
+def nettoyer_message(message):
+    if not isinstance(message, dict):
+        raise ValueError("Le message doit être un objet JSON")
+
+    raw = message.get("raw")
+    if not isinstance(raw, dict):
+        raw = message
+
+    valeur_brute = raw.get("value")
+
+    if isinstance(valeur_brute, bool) or valeur_brute is None:
+        raise ValueError("Valeur manquante ou invalide")
+
+    try:
+        valeur = float(valeur_brute)
+    except (TypeError, ValueError):
+        raise ValueError("Valeur non numérique")
+
     if not math.isfinite(valeur) or valeur < 0:
-        raise ValueError("Valeur invalide")
+        raise ValueError("Valeur négative ou non finie")
 
-    polluant = raw.get("parameter", {}).get("name")
+    parametre = raw.get("parameter")
+    if not isinstance(parametre, dict):
+        parametre = {}
+
+    polluant = parametre.get("name") or message.get("parameter")
+
     if polluant not in ("pm10", "pm25"):
         raise ValueError("Polluant non reconnu")
 
-    raw_unit = raw.get("parameter", {}).get("units") or msg.get("units")
-    unite = normalize_unit(raw_unit)
-    if unite is None:
-        raise ValueError("Unite invalide")
-    if unite == "mg/m³":
-        valeur *= 1000.0
+    unite_brute = parametre.get("units") or message.get("units")
+    unite = normaliser_unite(unite_brute)
 
-    period = raw.get("period") if isinstance(raw.get("period"), dict) else {}
-    dt_to = period.get("datetimeTo") if isinstance(period.get("datetimeTo"), dict) else {}
-    date_str = dt_to.get("utc") or msg.get("timestamp_utc")
+    if unite is None:
+        raise ValueError("Unité non reconnue")
+
+    if unite == "mg/m³":
+        valeur *= 1000
+
+    periode = raw.get("period")
+    if not isinstance(periode, dict):
+        periode = {}
+
+    datetime_to = periode.get("datetimeTo")
+    if not isinstance(datetime_to, dict):
+        datetime_to = {}
+
+    date_str = datetime_to.get("utc") or message.get("timestamp_utc")
+
     if not date_str:
         raise ValueError("Horodatage manquant")
 
-    horodatage = datetime.fromisoformat(str(date_str).replace("Z", "+00:00"))
+    try:
+        horodatage = datetime.fromisoformat(
+            str(date_str).replace("Z", "+00:00")
+        )
+    except ValueError:
+        raise ValueError("Format de date invalide")
+
     if horodatage.tzinfo is None:
         raise ValueError("Fuseau horaire manquant")
 
     horodatage = horodatage.astimezone(timezone.utc)
+
     if horodatage > datetime.now(timezone.utc):
         raise ValueError("Date dans le futur")
 
     return horodatage, polluant, valeur, "µg/m³"
 
 
-def sql_escape(val: str) -> str:
-    return val.replace("'", "''")
+# --------------------------------------------------
+# 5. EXTRACTION DE L'IDENTIFIANT DU CAPTEUR
+# --------------------------------------------------
+
+def extraire_sensor_id(message, kafka_key=None):
+    if isinstance(message, dict):
+        valeur = message.get("sensor_id")
+
+        if isinstance(valeur, int) and not isinstance(valeur, bool):
+            return valeur
+
+        if isinstance(valeur, str) and valeur.isdigit():
+            return int(valeur)
+
+    if kafka_key:
+        try:
+            return int(kafka_key.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+
+    return 0
 
 
-def exec_psql_batch(statements: list[str]) -> None:
-    if not statements:
-        return
-    container = os.getenv("POSTGRES_CONTAINER", "openaq_postgres")
-    user = os.getenv("POSTGRES_USER", "postgres")
-    db = os.getenv("POSTGRES_DB", "openaq")
+# --------------------------------------------------
+# 6. ENREGISTREMENT D'UN REJET DANS POSTGRESQL
+# --------------------------------------------------
 
-    sql_script = "BEGIN;\n" + "\n".join(statements) + "\nCOMMIT;\n"
-    proc = subprocess.run(
-        ["docker", "exec", "-i", container, "psql", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", db],
-        input=sql_script.encode("utf-8"),
-        capture_output=True,
-        check=False,
+def enregistrer_rejet(connexion, sensor_id, contenu, raison):
+    contenu_brut = json.dumps(
+        contenu,
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
     )
-    if proc.returncode != 0:
-        stderr_txt = proc.stderr.decode("utf-8", errors="replace")
-        raise RuntimeError(f"Erreur psql : {stderr_txt}")
+
+    empreinte = hashlib.sha256(
+        f"{sensor_id}:{contenu_brut}".encode("utf-8")
+    ).hexdigest()
+
+    with connexion.cursor() as curseur:
+        curseur.execute(
+            """
+            INSERT INTO rejets (
+                sensor_id,
+                contenu,
+                raison,
+                empreinte
+            )
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (empreinte) DO NOTHING
+            """,
+            (
+                sensor_id,
+                Json(contenu),
+                raison,
+                empreinte,
+            ),
+        )
+
+    connexion.commit()
 
 
-def build_rejet_sql(sensor_id: int, raw_payload: str, raison: str) -> str:
-    empreinte = hashlib.sha256(f"{sensor_id}:{raw_payload}".encode("utf-8")).hexdigest()
-    contenu_json = json.dumps({"ligne": raw_payload}, ensure_ascii=False)
-    return (
-        f"INSERT INTO rejets (sensor_id, contenu, raison, empreinte) "
-        f"VALUES ({sensor_id}, '{sql_escape(contenu_json)}'::jsonb, '{sql_escape(raison)}', '{empreinte}') "
-        f"ON CONFLICT (empreinte) DO NOTHING;"
-    )
+# --------------------------------------------------
+# 7. ENREGISTREMENT D'UNE MESURE DANS POSTGRESQL
+# --------------------------------------------------
+
+def enregistrer_mesure(
+    connexion,
+    sensor_id,
+    station,
+    horodatage,
+    polluant,
+    valeur,
+    unite,
+):
+    with connexion.cursor() as curseur:
+        curseur.execute(
+            """
+            INSERT INTO mesures (
+                sensor_id,
+                station,
+                horodatage,
+                polluant,
+                valeur,
+                unite
+            )
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (sensor_id, horodatage) DO NOTHING
+            """,
+            (
+                sensor_id,
+                station,
+                horodatage,
+                polluant,
+                valeur,
+                unite,
+            ),
+        )
+
+        inseree = curseur.rowcount == 1
+
+    connexion.commit()
+    return inseree
 
 
-def build_mesure_sql(
-    sensor_id: int,
-    station: str,
-    horodatage: datetime,
-    polluant: str,
-    valeur: float,
-    unite: str,
-) -> tuple[str, str]:
-    iso_ts = horodatage.isoformat()
-    ins_mesure = (
-        f"INSERT INTO mesures (sensor_id, station, horodatage, polluant, valeur, unite) "
-        f"VALUES ({sensor_id}, '{sql_escape(station)}', '{iso_ts}'::timestamptz, "
-        f"'{sql_escape(polluant)}', {valeur}, '{sql_escape(unite)}') "
-        f"ON CONFLICT (sensor_id, horodatage) DO NOTHING;"
-    )
-    ups_batch = (
-        f"INSERT INTO suivi_batch (sensor_id, dernier_horodatage) "
-        f"VALUES ({sensor_id}, '{iso_ts}'::timestamptz) "
-        f"ON CONFLICT (sensor_id) DO UPDATE SET dernier_horodatage = "
-        f"GREATEST(suivi_batch.dernier_horodatage, EXCLUDED.dernier_horodatage);"
-    )
-    return ins_mesure, ups_batch
+# --------------------------------------------------
+# 8. MISE A JOUR IDEMPOTENTE DE REDIS
+# --------------------------------------------------
+
+REDIS_SCRIPT = """
+local latest_key = KEYS[1]
+local recent_key = KEYS[2]
+
+local encoded = ARGV[1]
+local timestamp = ARGV[2]
+
+-- Mettre a jour la derniere mesure seulement
+-- si elle est plus recente que celle deja stockee.
+local current = redis.call("GET", latest_key)
+
+if not current then
+    redis.call("SET", latest_key, encoded)
+else
+    local ok, data = pcall(cjson.decode, current)
+
+    if not ok or not data.horodatage
+       or timestamp >= data.horodatage then
+        redis.call("SET", latest_key, encoded)
+    end
+end
+
+-- Eviter les doublons lors d'une relecture Kafka.
+redis.call("LREM", recent_key, 0, encoded)
+redis.call("LPUSH", recent_key, encoded)
+redis.call("LTRIM", recent_key, 0, 49)
+
+return 1
+"""
 
 
 def mettre_a_jour_redis(
-    r: redis.Redis,
-    sensor_id: int,
-    station: str,
-    horodatage: datetime,
-    polluant: str,
-    valeur: float,
-    unite: str,
-    source: str,
-) -> None:
+    client,
+    sensor_id,
+    station,
+    horodatage,
+    polluant,
+    valeur,
+    unite,
+    source,
+):
     snapshot = {
         "sensor_id": sensor_id,
         "station": station,
@@ -162,108 +313,255 @@ def mettre_a_jour_redis(
         "unite": unite,
         "source": source,
     }
-    encoded = json.dumps(snapshot, ensure_ascii=False)
+
+    encoded = json.dumps(
+        snapshot,
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
     latest_key = f"openaq:dernier:capteur:{sensor_id}"
     recent_key = f"openaq:recent:capteur:{sensor_id}"
 
-    pipe = r.pipeline()
-    pipe.set(latest_key, encoded)
-    pipe.lpush(recent_key, encoded)
-    pipe.ltrim(recent_key, 0, 49)
-    pipe.execute()
+    client.eval(
+        REDIS_SCRIPT,
+        2,
+        latest_key,
+        recent_key,
+        encoded,
+        horodatage.isoformat(),
+    )
 
 
-def main() -> None:
+# --------------------------------------------------
+# 9. TRAITEMENT D'UN MESSAGE KAFKA
+# --------------------------------------------------
+
+def traiter_message(
+    message_kafka,
+    connexion,
+    client_redis,
+    producteur_rejets,
+    topic_rejets,
+):
+    sensor_id = 0
+    message = None
+
+    try:
+        # Décodage JSON effectué ici pour pouvoir
+        # traiter aussi les messages JSON mal formés.
+        message = json.loads(
+            message_kafka.value.decode("utf-8")
+        )
+
+        sensor_id = extraire_sensor_id(
+            message,
+            message_kafka.key,
+        )
+
+        if sensor_id not in STATIONS:
+            raise ValueError("Capteur non reconnu")
+
+        horodatage, polluant, valeur, unite = nettoyer_message(
+            message
+        )
+
+        station = STATIONS[sensor_id]
+
+        inseree = enregistrer_mesure(
+            connexion,
+            sensor_id,
+            station,
+            horodatage,
+            polluant,
+            valeur,
+            unite,
+        )
+
+        source = (
+            message.get("source", "kafka")
+            if isinstance(message, dict)
+            else "kafka"
+        )
+
+        mettre_a_jour_redis(
+            client_redis,
+            sensor_id,
+            station,
+            horodatage,
+            polluant,
+            valeur,
+            unite,
+            str(source),
+        )
+
+        return "inseree" if inseree else "doublon"
+
+    except (ValueError, TypeError, KeyError, UnicodeDecodeError,
+            json.JSONDecodeError) as erreur:
+
+        raison = str(erreur)
+
+        # Conserver le contenu reçu même si le JSON est invalide.
+        if message is None:
+            contenu = {
+                "message_brut": message_kafka.value.decode(
+                    "utf-8",
+                    errors="replace",
+                )
+            }
+        else:
+            contenu = message
+
+        enregistrer_rejet(
+            connexion,
+            sensor_id,
+            contenu,
+            raison,
+        )
+
+        # Le rejet doit être publié avec succès avant
+        # de considérer le message comme traité.
+        producteur_rejets.send(
+            topic_rejets,
+            key=sensor_id,
+            value={
+                "sensor_id": sensor_id,
+                "raison": raison,
+                "contenu": contenu,
+            },
+        ).get(timeout=10)
+
+        return "rejet"
+
+
+# --------------------------------------------------
+# 10. PROGRAMME PRINCIPAL
+# --------------------------------------------------
+
+def main():
     load_dotenv()
+
     signal.signal(signal.SIGINT, handle_stop)
     signal.signal(signal.SIGTERM, handle_stop)
 
     bootstrap_servers = [
-        s.strip()
-        for s in os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092").split(",")
-        if s.strip()
+        serveur.strip()
+        for serveur in os.getenv(
+            "KAFKA_BOOTSTRAP_SERVERS",
+            "localhost:9092",
+        ).split(",")
+        if serveur.strip()
     ]
-    topic_raw = os.getenv("KAFKA_TOPIC_RAW", "openaq.mesures")
-    topic_rejects = os.getenv("KAFKA_TOPIC_REJECTS", "openaq.rejets")
-    group_id = os.getenv("KAFKA_CONSUMER_GROUP", "openaq-consumer-group")
 
-    consumer = KafkaConsumer(
-        topic_raw,
-        bootstrap_servers=bootstrap_servers,
-        group_id=group_id,
-        auto_offset_reset="earliest",
-        enable_auto_commit=False,
-        value_deserializer=lambda v: json.loads(v.decode("utf-8")),
+    topic_raw = os.getenv(
+        "KAFKA_TOPIC_RAW",
+        "openaq.mesures",
     )
 
-    reject_producer = KafkaProducer(
-        bootstrap_servers=bootstrap_servers,
-        key_serializer=lambda k: str(k).encode("utf-8") if k is not None else None,
-        value_serializer=lambda v: json.dumps(v, ensure_ascii=False).encode("utf-8"),
+    topic_rejets = os.getenv(
+        "KAFKA_TOPIC_REJECTS",
+        "openaq.rejets",
     )
 
-    r_client = get_redis_client()
-    traites = 0
+    group_id = os.getenv(
+        "KAFKA_CONSUMER_GROUP",
+        "openaq-consumer-group",
+    )
+
+    connexion = creer_connexion_postgres()
+    client_redis = creer_client_redis()
+
+    consumer = None
+    producteur_rejets = None
+
+    mesures_inserees = 0
+    doublons = 0
     rejets = 0
 
     try:
+        consumer = KafkaConsumer(
+            topic_raw,
+            bootstrap_servers=bootstrap_servers,
+            group_id=group_id,
+            auto_offset_reset="earliest",
+            enable_auto_commit=False,
+        )
+
+        producteur_rejets = KafkaProducer(
+            bootstrap_servers=bootstrap_servers,
+            key_serializer=lambda cle: str(cle).encode("utf-8"),
+            value_serializer=lambda valeur: json.dumps(
+                valeur,
+                ensure_ascii=False,
+            ).encode("utf-8"),
+            acks="all",
+            retries=3,
+        )
+
+        print("Consommateur Kafka démarré.")
+        print(f"Topic écouté : {topic_raw}")
+        print(f"Groupe : {group_id}")
+
         while running:
-            records = consumer.poll(timeout_ms=500)
+            records = consumer.poll(timeout_ms=1000)
+
             if not records:
                 continue
 
-            sql_statements: list[str] = []
-            redis_updates: list[tuple[int, str, datetime, str, float, str, str]] = []
+            nouvelles = 0
+            doublons_lot = 0
+            rejets_lot = 0
 
+            # Si une erreur technique survient, aucun offset
+            # de ce lot ne sera validé.
             for _, messages in records.items():
-                for message in messages:
-                    msg = message.value
-                    raw_str = json.dumps(msg, ensure_ascii=False)
-                    sensor_id = int(msg.get("sensor_id", 0)) if isinstance(msg, dict) else 0
-
-                    if sensor_id not in STATIONS:
-                        rejets += 1
-                        sql_statements.append(build_rejet_sql(sensor_id, raw_str, "Capteur non reconnu"))
-                        reject_producer.send(
-                            topic_rejects,
-                            key=sensor_id,
-                            value={"sensor_id": sensor_id, "raison": "Capteur non reconnu", "contenu": msg},
-                        )
-                        continue
-
-                    try:
-                        horodatage, polluant, valeur, unite = nettoyer_message(msg)
-                    except (ValueError, KeyError, TypeError) as exc:
-                        rejets += 1
-                        sql_statements.append(build_rejet_sql(sensor_id, raw_str, str(exc)))
-                        reject_producer.send(
-                            topic_rejects,
-                            key=sensor_id,
-                            value={"sensor_id": sensor_id, "raison": str(exc), "contenu": msg},
-                        )
-                        continue
-
-                    station = STATIONS[sensor_id]
-                    ins_m, ups_b = build_mesure_sql(sensor_id, station, horodatage, polluant, valeur, unite)
-                    sql_statements.extend([ins_m, ups_b])
-                    redis_updates.append(
-                        (sensor_id, station, horodatage, polluant, valeur, unite, str(msg.get("source") or "kafka"))
+                for message_kafka in messages:
+                    resultat = traiter_message(
+                        message_kafka,
+                        connexion,
+                        client_redis,
+                        producteur_rejets,
+                        topic_rejets,
                     )
-                    traites += 1
 
-            exec_psql_batch(sql_statements)
-            for item in redis_updates:
-                mettre_a_jour_redis(r_client, *item)
+                    if resultat == "inseree":
+                        nouvelles += 1
+                    elif resultat == "doublon":
+                        doublons_lot += 1
+                    elif resultat == "rejet":
+                        rejets_lot += 1
 
-            reject_producer.flush()
+            # Attendre la confirmation des publications Kafka.
+            producteur_rejets.flush()
+
+            # Valider les offsets seulement après le traitement.
             consumer.commit()
-            print(f"Batch validé -> Mesures traitées: {traites} | Rejets: {rejets}")
+
+            mesures_inserees += nouvelles
+            doublons += doublons_lot
+            rejets += rejets_lot
+
+            print(
+                f"Lot validé | Nouvelles mesures : {nouvelles} "
+                f"| Doublons : {doublons_lot} "
+                f"| Rejets : {rejets_lot}"
+            )
+
     finally:
-        r_client.close()
-        reject_producer.flush()
-        reject_producer.close()
-        consumer.close()
-        print(f"Arrêt propre. Mesures traitées: {traites} | Rejets: {rejets}")
+        if consumer is not None:
+            consumer.close()
+
+        if producteur_rejets is not None:
+            producteur_rejets.close()
+
+        client_redis.close()
+        connexion.close()
+
+        print("\nArrêt du consommateur.")
+        print(f"Mesures insérées : {mesures_inserees}")
+        print(f"Doublons ignorés : {doublons}")
+        print(f"Rejets : {rejets}")
 
 
 if __name__ == "__main__":
