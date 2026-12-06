@@ -172,6 +172,7 @@ Avant de commencer, Docker Desktop doit être démarré et le fichier .env confi
 
 ## 1. Démarrer les services nécessaires
 
+```powershell
 docker compose up -d postgres redis kafka
 
 ## 2. Démarrer le Consumer Kafka
