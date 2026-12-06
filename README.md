@@ -41,25 +41,38 @@ Les fonctionnalités réalisées sont :
 - Gestion des données invalides dans une table de rejets.
 - Automatisation du traitement avec Docker.
 
-## Traitement streaming
+## Traitement Streaming
 
-Le Streaming simule l'arrivée progressive de mesures et les transmet via Kafka.
+Le streaming sert à transmettre les mesures à Kafka, puis à les traiter avec un Consumer.
 
-Concrètement :
+Producer Kafka
 
-- Le Producer lit les fichiers JSONL de data/simulation.
-- Il déduit le capteur du nom du fichier.
-- Il vérifie la structure des données et prépare les messages.
-- Il publie les mesures dans le topic Kafka openaq.mesures.
-- Les messages invalides partent dans openaq.rejets.
+Le fichier producer.py propose deux modes :
 
-Côté Consumer :
+Mode simulation : lecture des fichiers JSONL présents dans data/simulation.
+Mode API : interrogation de l'API OpenAQ pour récupérer les nouvelles mesures.
 
-- Il récupère les messages depuis Kafka.
-- Il valide les données et les enregistre dans PostgreSQL.
-- Il met à jour Redis avec la dernière mesure connue de chaque capteur.
+Le Producer :
 
-Les données se consultent ensuite dans Streamlit. Le Consumer travaille avec un groupe Kafka et valide les offsets après l'enregistrement. Les insertions PostgreSQL sont idempotentes, ce qui limite les doublons lors des rejeux.
+le fichier producer.py : 
+
+- Identifie le capteur.
+- Vérifie et prépare les messages.
+- Publie les mesures dans le topic Kafka openaq.mesures.
+- Envoie les messages invalides dans openaq.rejets.
+- Gère les erreurs API et les nouvelles tentatives.
+
+Consumer Kafka
+
+Le fichier consummer.py :
+
+- Récupère les messages depuis Kafka.
+- Valide les données.
+- Insère les mesures dans PostgreSQL sans doublons.
+- Met à jour Redis avec la dernière mesure connue de chaque capteur.
+- Envoie les messages invalides dans la table rejets et le topic openaq.rejets.
+
+Les offsets Kafka sont validés après le traitement des messages.
 
 ## Capteurs utilisés
 
@@ -124,7 +137,7 @@ http://localhost:8501
 - Dockerfile : configuration du conteneur Python.
 - docker-compose.yml : démarrage des services.
 - requirements.txt : dépendances Python.
-- producer.py : lecture des fichiers de simulation et publication dans Kafka.
+- producer.py : récupération des données en mode API ou simulation et publication dans Kafka.
 - consummer.py : consommation des messages Kafka, validation et stockage.
 - app.py : application de visualisation Streamlit.
 
@@ -227,14 +240,18 @@ Les données stockées dans les volumes Docker sont conservées après l'arrêt 
 
 ### Tests Streaming
 
-- Envoi de 2 794 messages depuis les fichiers JSONL de simulation.
-- Vérification de l'absence de rejets lors du test du Producer.
-- Consommation des messages avec Kafka.
-- Insertion de 2 794 mesures dans PostgreSQL.
-- Vérification des quatre clés capteurs dans Redis.
-- Vérification de l'affichage des données dans Streamlit.
-  
-Les tests ont tourné en mode simulation sur 2 794 messages JSONL. Les messages sont passés par Kafka, puis ont été enregistrés dans PostgreSQL et Redis. Vérification finale dans le tableau de bord Streamlit. Le test du Producer n'a produit aucun rejet.
+Les tests ont porté sur 2 794 messages envoyés depuis les fichiers JSONL de simulation.
+
+- Le Producer n'a produit aucun rejet.
+- Les messages ont été consommés avec Kafka.
+- Les 2 794 mesures se retrouvent bien dans PostgreSQL.
+- Les rejeux n'ont créé aucun doublon.
+- Les quatre clés capteurs sont présentes dans Redis.
+- Les données s'affichent dans Streamlit.
+- Un message invalide a été testé : le rejet est enregistré dans PostgreSQL et envoyé dans openaq.rejets.
+- Un test ponctuel du Producer en mode API a envoyé 52 messages à Kafka, sans nouveau doublon ni rejet.
+
+Le lancement complet via Docker Compose a aussi été vérifié.
 
 ## Répartition du travail
 
