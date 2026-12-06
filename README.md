@@ -172,12 +172,11 @@ Avant de commencer, Docker Desktop doit être démarré et le fichier .env confi
 
 ## 1. Démarrer les services nécessaires
 
-```powershell
-docker compose up -d postgres redis kafka
+`docker compose up -d postgres redis kafka`
 
 ## 2. Démarrer le Consumer Kafka
 
-docker compose up -d consumer
+`docker compose up -d consumer`
 
 Le Consumer écoute le topic openaq.mesures et traite les messages reçus.
 
@@ -185,7 +184,7 @@ Le Consumer écoute le topic openaq.mesures et traite les messages reçus.
 
 Pour envoyer les fichiers JSONL de simulation vers Kafka :
 
-docker compose up producer
+`docker compose up producer`
 
 Le Producer lit les fichiers du dossier data/simulation et publie les mesures dans Kafka.
 
@@ -193,35 +192,35 @@ Le Producer lit les fichiers du dossier data/simulation et publie les mesures da
 
 Collecte ponctuelle depuis OpenAQ :
 
-docker compose run --rm producer python producer.py --mode api --once --lookback-hours 336
+`docker compose run --rm producer python producer.py --mode api --once --lookback-hours 336`
 
 Collecte continue, avec un intervalle de 5 minutes :
 
-docker compose run --rm producer python producer.py --mode api --interval 300
+`docker compose run --rm producer python producer.py --mode api --interval 300`
 
 Le mode API exige une clé OpenAQ valide dans le fichier .env.
 
 ## 5. Vérifier les logs du Consumer
 
-docker compose logs -f consumer
+`docker compose logs -f consumer`
 
 ## 6. Démarrer le tableau de bord Streamlit
 
-docker compose up -d streamlit
+`docker compose up -d streamlit`
 
 L'application est accessible à l'adresse http://localhost:8501.
 
 ## 7. Vérifier les données dans PostgreSQL
 
-docker compose exec postgres psql -U postgres -d openaq -c "SELECT sensor_id, COUNT(*) FROM mesures GROUP BY sensor_id ORDER BY sensor_id;"
+`docker compose exec postgres psql -U postgres -d openaq -c "SELECT sensor_id, COUNT(*) FROM mesures GROUP BY sensor_id ORDER BY sensor_id;"`
 
 ## 8. Vérifier les clés Redis
 
-docker compose exec redis redis-cli KEYS "openaq:dernier:capteur:*"
+`docker compose exec redis redis-cli KEYS "openaq:dernier:capteur:*"`
 
 ## 9. Arrêter les services
 
-docker compose down
+`docker compose down`
 
 Les données stockées dans les volumes Docker restent en place après l'arrêt des conteneurs.
 
