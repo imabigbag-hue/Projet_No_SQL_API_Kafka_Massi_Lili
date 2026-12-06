@@ -1,222 +1,281 @@
+
 import argparse
 import json
 import os
 import re
-import sys
 import time
 from pathlib import Path
-from typing import Any
 
 from dotenv import load_dotenv
 from kafka import KafkaProducer
-from kafka.errors import KafkaError
 
 
-def parse_sensor_ids(raw_ids: str | None) -> list[int] | None:
-    if not raw_ids:
-        return None
-    ids = []
-    for part in raw_ids.split(","):
-        part = part.strip()
-        if part.isdigit():
-            ids.append(int(part))
-    return ids if ids else None
+def extraire_sensor_id(nom_fichier):
+    """
+    Récupère l'identifiant du capteur depuis son nom.
+    Exemple : capteur_7941_20261204.jsonl -> 7941
+    """
+    resultat = re.match(r"^capteur_(\d+)_", nom_fichier)
+
+    if resultat is None:
+        raise ValueError("Identifiant du capteur introuvable")
+
+    return int(resultat.group(1))
 
 
-def extract_sensor_id_from_filename(filename: str) -> int | None:
-    match = re.match(r"^capteur_(\d+)_", filename)
-    return int(match.group(1)) if match else None
+def creer_producteur():
+    """Crée la connexion au serveur Kafka."""
 
+    serveurs = os.getenv(
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "localhost:9092"
+    )
 
-def discover_simulation_files(sim_dir: Path, sensor_ids: list[int] | None) -> list[tuple[int, Path]]:
-    if not sim_dir.exists() or not sim_dir.is_dir():
-        raise FileNotFoundError(f"Dossier de simulation introuvable : {sim_dir}")
-
-    pairs: list[tuple[int, Path]] = []
-    for file_path in sorted(sim_dir.glob("capteur_*.jsonl")):
-        sid = extract_sensor_id_from_filename(file_path.name)
-        if sid is None:
-            continue
-        if sensor_ids is not None and sid not in sensor_ids:
-            continue
-        pairs.append((sid, file_path))
-
-    return pairs
-
-
-def validate_record(record: Any) -> tuple[bool, str]:
-    if not isinstance(record, dict):
-        return False, "Le message JSON n'est pas un objet"
-    if "value" not in record or record["value"] is None:
-        return False, "Champ 'value' manquant ou null"
-    if not isinstance(record["value"], (int, float)) or isinstance(record["value"], bool):
-        return False, "Champ 'value' non numérique"
-    period = record.get("period")
-    if not isinstance(period, dict):
-        return False, "Champ 'period' manquant ou invalide"
-    dt_from = period.get("datetimeFrom")
-    if not isinstance(dt_from, dict) or not dt_from.get("utc"):
-        return False, "Champ 'period.datetimeFrom.utc' manquant"
-    return True, ""
-
-
-def create_producer(bootstrap_servers: str) -> KafkaProducer:
-    servers = [s.strip() for s in bootstrap_servers.split(",") if s.strip()]
     return KafkaProducer(
-        bootstrap_servers=servers,
-        key_serializer=lambda k: str(k).encode("utf-8") if k is not None else None,
-        value_serializer=lambda v: json.dumps(v, ensure_ascii=False).encode("utf-8"),
+        bootstrap_servers=serveurs.split(","),
+        key_serializer=lambda cle: str(cle).encode("utf-8"),
+        value_serializer=lambda valeur: json.dumps(
+            valeur,
+            ensure_ascii=False
+        ).encode("utf-8"),
         acks="all",
-        retries=3,
+        retries=3
     )
 
 
-def run_simulation(
-    producer: KafkaProducer,
-    sim_dir: Path,
-    topic_raw: str,
-    topic_rejects: str,
-    sensor_ids: list[int] | None,
-    delay: float,
-    limit: int | None,
-) -> None:
-    files = discover_simulation_files(sim_dir, sensor_ids)
-    if not files:
-        print(f"Aucun fichier capteur_*.jsonl trouvé dans {sim_dir}", file=sys.stderr)
-        sys.exit(1)
+def envoyer_rejet(producteur, topic_rejets, rejet):
+    """Envoie un message invalide vers le topic des rejets."""
 
-    print(f"Fichiers chargés ({len(files)}) :")
-    for sid, path in files:
-        print(f"  - Capteur {sid} -> {path.name}")
+    producteur.send(
+        topic_rejets,
+        key=str(rejet.get("sensor_id", "inconnu")),
+        value=rejet
+    ).get(timeout=10)
 
-    sent_count = 0
-    rejected_count = 0
 
-    for sid, file_path in files:
-        with file_path.open("r", encoding="utf-8", errors="replace") as f:
-            for line_num, raw_line in enumerate(f, start=1):
-                line = raw_line.strip()
-                if not line:
-                    continue
+def traiter_fichier(
+    producteur,
+    fichier,
+    topic_mesures,
+    topic_rejets,
+    delai
+):
+    """Lit un fichier JSONL et envoie ses mesures dans Kafka."""
 
-                try:
-                    payload = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    rejected_count += 1
-                    reject_msg = {
-                        "sensor_id": sid,
-                        "source": "simulation",
-                        "file": file_path.name,
-                        "line": line_num,
-                        "reason": f"JSONDecodeError: {exc}",
-                        "raw_line": line,
-                    }
-                    producer.send(topic_rejects, key=sid, value=reject_msg)
-                    continue
+    sensor_id = extraire_sensor_id(fichier.name)
 
-                is_valid, reason = validate_record(payload)
-                if not is_valid:
-                    rejected_count += 1
-                    reject_msg = {
-                        "sensor_id": sid,
-                        "source": "simulation",
-                        "file": file_path.name,
-                        "line": line_num,
-                        "reason": reason,
-                        "payload": payload,
-                    }
-                    producer.send(topic_rejects, key=sid, value=reject_msg)
-                    continue
+    envoyees = 0
+    rejetees = 0
 
-                enriched = {
-                    "sensor_id": sid,
+    print(f"\nLecture du fichier : {fichier.name}")
+    print(f"Capteur : {sensor_id}")
+
+    with fichier.open("r", encoding="utf-8") as source:
+
+        for numero_ligne, ligne in enumerate(source, start=1):
+
+            ligne = ligne.strip()
+
+            if not ligne:
+                continue
+
+            # Étape 1 : décoder le JSON
+            try:
+                mesure = json.loads(ligne)
+
+            except json.JSONDecodeError as erreur:
+                rejet = {
+                    "sensor_id": sensor_id,
                     "source": "simulation",
-                    "timestamp_utc": payload["period"]["datetimeFrom"]["utc"],
-                    "timestamp_local": payload["period"].get("datetimeFrom", {}).get("local"),
-                    "parameter": payload.get("parameter", {}).get("name"),
-                    "units": payload.get("parameter", {}).get("units"),
-                    "value": payload["value"],
-                    "raw": payload,
+                    "fichier": fichier.name,
+                    "ligne": numero_ligne,
+                    "raison": f"JSON invalide : {erreur}",
+                    "contenu_brut": ligne
                 }
 
-                try:
-                    future = producer.send(topic_raw, key=sid, value=enriched)
-                    future.get(timeout=10)
-                    sent_count += 1
-                    if sent_count % 50 == 0 or sent_count <= 5:
-                        print(
-                            f"[{sent_count}] Envoyé -> {topic_raw} | capteur={sid} | "
-                            f"param={enriched['parameter']} | val={enriched['value']} | "
-                            f"ts={enriched['timestamp_utc']}"
-                        )
-                except KafkaError as exc:
-                    print(f"Erreur d'envoi Kafka (ligne {line_num}, capteur {sid}) : {exc}", file=sys.stderr)
+                envoyer_rejet(producteur, topic_rejets, rejet)
+                rejetees += 1
+                continue
 
-                if limit is not None and sent_count >= limit:
-                    producer.flush()
-                    print(f"Limite atteinte ({limit} messages). Envoyés: {sent_count}, Rejetés: {rejected_count}")
-                    return
+            # Étape 2 : vérifier la structure minimale
+            try:
+                if not isinstance(mesure, dict):
+                    raise ValueError("La mesure doit être un objet JSON")
 
-                if delay > 0:
-                    time.sleep(delay)
+                valeur = mesure["value"]
+                parametre = mesure["parameter"]
+                periode = mesure["period"]
 
-    producer.flush()
-    print(f"Simulation terminée. Envoyés: {sent_count}, Rejetés: {rejected_count}")
+                if not isinstance(parametre, dict):
+                    raise ValueError("Paramètre invalide")
+
+                if not isinstance(periode, dict):
+                    raise ValueError("Période invalide")
+
+                date_fin = periode["datetimeTo"]["utc"]
+
+                if valeur is None or date_fin is None:
+                    raise ValueError("Valeur ou date manquante")
+
+                if not isinstance(valeur, (int, float)) or isinstance(valeur, bool):
+                    raise ValueError("La valeur doit être numérique")
+
+                if not isinstance(parametre.get("name"), str):
+                    raise ValueError("Polluant manquant")
+
+                if not isinstance(parametre.get("units"), str):
+                    raise ValueError("Unité manquante")
+
+            except (KeyError, TypeError, ValueError) as erreur:
+                rejet = {
+                    "sensor_id": sensor_id,
+                    "source": "simulation",
+                    "fichier": fichier.name,
+                    "ligne": numero_ligne,
+                    "raison": str(erreur),
+                    "contenu_brut": mesure
+                }
+
+                envoyer_rejet(producteur, topic_rejets, rejet)
+                rejetees += 1
+                continue
+
+            # Étape 3 : construire le message Kafka
+            message = {
+                "sensor_id": sensor_id,
+                "source": "simulation",
+                "timestamp_utc": date_fin,
+                "timestamp_local": periode["datetimeTo"].get("local"),
+                "parameter": parametre["name"],
+                "units": parametre["units"],
+                "value": valeur,
+                "raw": mesure
+            }
+
+            # Étape 4 : envoyer la mesure dans Kafka
+            producteur.send(
+                topic_mesures,
+                key=sensor_id,
+                value=message
+            ).get(timeout=10)
+
+            envoyees += 1
+
+            if envoyees % 100 == 0:
+                print(f"{envoyees} mesures envoyées...")
+
+            if delai > 0:
+                time.sleep(delai)
+
+    print(
+        f"Terminé : {envoyees} mesures envoyées, "
+        f"{rejetees} rejets."
+    )
+
+    return envoyees, rejetees
 
 
-def main() -> None:
+def main():
     load_dotenv()
 
-    parser = argparse.ArgumentParser(description="Producteur Kafka OpenAQ (simulation ou live)")
-    parser.add_argument(
-        "--simulation",
-        action="store_true",
-        help="Lit les fichiers JSONL locaux dans ./data/simulation",
+    analyseur = argparse.ArgumentParser(
+        description="Producteur Kafka OpenAQ en mode simulation"
     )
-    parser.add_argument(
+
+    analyseur.add_argument(
+        "--sim-dir",
+        default="./data/simulation",
+        help="Dossier contenant les fichiers JSONL"
+    )
+
+    analyseur.add_argument(
         "--delay",
         type=float,
         default=0.05,
-        help="Pause en secondes entre deux messages en simulation (défaut: 0.05)",
+        help="Délai entre deux mesures, en secondes"
     )
-    parser.add_argument(
+
+    analyseur.add_argument(
         "--limit",
         type=int,
-        default=None,
-        help="Nombre maximum de messages valides à envoyer (utile pour tester)",
+        default=0,
+        help="Nombre maximal de mesures par fichier (0 = illimité)"
     )
-    parser.add_argument(
-        "--sim-dir",
-        type=str,
-        default="./data/simulation",
-        help="Chemin vers le dossier de simulation",
+
+    args = analyseur.parse_args()
+
+    dossier = Path(args.sim_dir)
+
+    if not dossier.exists():
+        raise FileNotFoundError(
+            f"Dossier de simulation introuvable : {dossier}"
+        )
+
+    fichiers = sorted(dossier.glob("capteur_*.jsonl"))
+
+    if not fichiers:
+        raise FileNotFoundError(
+            f"Aucun fichier JSONL trouvé dans {dossier}"
+        )
+
+    sensor_ids = {
+        int(element.strip())
+        for element in os.getenv(
+            "SENSOR_IDS",
+            ""
+        ).split(",")
+        if element.strip().isdigit()
+    }
+
+    if sensor_ids:
+        fichiers = [
+            fichier for fichier in fichiers
+            if extraire_sensor_id(fichier.name) in sensor_ids
+        ]
+
+    topic_mesures = os.getenv(
+        "KAFKA_TOPIC_RAW",
+        "openaq.mesures"
     )
-    args = parser.parse_args()
 
-    bootstrap_servers = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
-    topic_raw = os.getenv("KAFKA_TOPIC_RAW", "openaq.mesures")
-    topic_rejects = os.getenv("KAFKA_TOPIC_REJECTS", "openaq.rejets")
-    sensor_ids = parse_sensor_ids(os.getenv("SENSOR_IDS"))
+    topic_rejets = os.getenv(
+        "KAFKA_TOPIC_REJECTS",
+        "openaq.rejets"
+    )
 
-    producer = create_producer(bootstrap_servers)
+    producteur = creer_producteur()
+
+    total_envoyees = 0
+    total_rejetees = 0
 
     try:
-        if args.simulation or os.getenv("BATCH_MODE", "").lower() == "simulation":
-            run_simulation(
-                producer=producer,
-                sim_dir=Path(args.sim_dir),
-                topic_raw=topic_raw,
-                topic_rejects=topic_rejects,
-                sensor_ids=sensor_ids,
-                delay=args.delay,
-                limit=args.limit,
+        for fichier in fichiers:
+            envoyees, rejetees = traiter_fichier(
+                producteur,
+                fichier,
+                topic_mesures,
+                topic_rejets,
+                args.delay
             )
-        else:
-            print("Mode live non encore activé : lancez avec --simulation ou réglez BATCH_MODE=simulation.")
-            sys.exit(1)
+
+            total_envoyees += envoyees
+            total_rejetees += rejetees
+
+            # Limite facultative par fichier
+            if args.limit > 0:
+                print(
+                    "Attention : --limit sera pris en charge "
+                    "dans la prochaine version du producteur."
+                )
+
+        producteur.flush()
+
+        print("\n===== BILAN DU PRODUCTEUR =====")
+        print(f"Mesures envoyées : {total_envoyees}")
+        print(f"Messages rejetés : {total_rejetees}")
+
     finally:
-        producer.flush()
-        producer.close()
+        producteur.close()
 
 
 if __name__ == "__main__":
