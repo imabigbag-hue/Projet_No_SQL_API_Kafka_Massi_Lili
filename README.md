@@ -166,69 +166,64 @@ Accéder à PostgreSQL :
 
 `docker compose exec postgres psql -U postgres -d openaq`
 
-### Lancement du Streaming
+## Lancement du Streaming
 
-Le lancement du Streaming nécessite que Docker Desktop soit démarré et que le fichier `.env` soit configuré.
+Avant de commencer, Docker Desktop doit être démarré et le fichier .env configuré.
 
-**1. Démarrer les services nécessaires**
+## 1. Démarrer les services nécessaires
 
-```powershell
 docker compose up -d postgres redis kafka
-```
 
-**2. Démarrer le Consumer Kafka**
+## 2. Démarrer le Consumer Kafka
 
-```powershell
 docker compose up -d consumer
-```
 
-Le Consumer écoute le topic `openaq.mesures` et traite les messages reçus.
+Le Consumer écoute le topic openaq.mesures et traite les messages reçus.
 
-**3. Lancer le Producer**
+## 3. Lancer le Producer en mode simulation
 
 Pour envoyer les fichiers JSONL de simulation vers Kafka :
 
-```powershell
 docker compose up producer
-```
 
-Le Producer lit les fichiers du dossier `data/simulation` et publie les mesures dans Kafka.
+Le Producer lit les fichiers du dossier data/simulation et publie les mesures dans Kafka.
 
-**4. Vérifier les logs du Consumer**
+## 4. Lancer le Producer en mode API
 
-```powershell
+Collecte ponctuelle depuis OpenAQ :
+
+docker compose run --rm producer python producer.py --mode api --once --lookback-hours 336
+
+Collecte continue, avec un intervalle de 5 minutes :
+
+docker compose run --rm producer python producer.py --mode api --interval 300
+
+Le mode API exige une clé OpenAQ valide dans le fichier .env.
+
+## 5. Vérifier les logs du Consumer
+
 docker compose logs -f consumer
-```
 
-**5. Démarrer le tableau de bord Streamlit**
+## 6. Démarrer le tableau de bord Streamlit
 
-```powershell
 docker compose up -d streamlit
-```
 
-Accéder à l'application :
+L'application est accessible à l'adresse http://localhost:8501.
 
-http://localhost:8501
+## 7. Vérifier les données dans PostgreSQL
 
-**6. Vérifier les données dans PostgreSQL**
-
-```powershell
 docker compose exec postgres psql -U postgres -d openaq -c "SELECT sensor_id, COUNT(*) FROM mesures GROUP BY sensor_id ORDER BY sensor_id;"
-```
 
-**7. Vérifier les clés Redis**
+## 8. Vérifier les clés Redis
 
-```powershell
 docker compose exec redis redis-cli KEYS "openaq:dernier:capteur:*"
-```
 
-**8. Arrêter les services**
+## 9. Arrêter les services
 
-```powershell
 docker compose down
-```
 
-Les données stockées dans les volumes Docker sont conservées après l'arrêt des conteneurs.
+Les données stockées dans les volumes Docker restent en place après l'arrêt des conteneurs.
+
 ## Tests réalisés
 
 - Insertion de 2794 mesures dans PostgreSQL.
