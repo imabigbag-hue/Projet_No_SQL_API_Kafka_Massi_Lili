@@ -10,6 +10,7 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 from kafka import KafkaProducer
+from api_client import requete_api
 
 
 API = "https://api.openaq.org/v3"
@@ -78,7 +79,7 @@ def construire_message(mesure, sensor_id, source):
 
     date_fin = datetime_to.get("utc")
 
-    if date_fin is None or valeur is None:
+    if not isinstance(date_fin, str) or valeur is None:
         raise ValueError("Valeur ou date manquante")
 
     if isinstance(valeur, bool) or not isinstance(valeur, (int, float)):
@@ -238,59 +239,6 @@ def mode_simulation(args, producteur, topic_mesures, topic_rejets):
 
 #  requetes api avec nouvelles tentatives
 
-def requete_api(url, headers, params):
-
-    for tentative in range(5):
-
-        try:
-            response = requests.get(
-                url,
-                headers=headers,
-                params=params,
-                timeout=60
-            )
-
-            if response.status_code == 429 or response.status_code >= 500:
-
-                if tentative == 4:
-                    response.raise_for_status()
-
-                attente = response.headers.get("Retry-After")
-
-                try:
-                    attente = float(attente)
-                except (TypeError, ValueError):
-                    attente = min(2 ** tentative, 60)
-
-                attente = min(attente, 120)
-
-                print(
-                    f"API HTTP {response.status_code}. "
-                    f"Nouvelle tentative dans {attente} secondes."
-                )
-
-                time.sleep(attente)
-                continue
-
-            response.raise_for_status()
-            return response.json()
-
-        except requests.exceptions.RequestException:
-
-            if tentative == 4:
-                raise
-
-            attente = min(2 ** tentative, 60)
-
-            print(
-                f"Erreur de connexion API. "
-                f"Nouvelle tentative dans {attente} secondes."
-            )
-
-            time.sleep(attente)
-
-
-
 # recuperation des mesures openaq
 
 def recuperer_mesures(sensor_id, headers, debut, fin):
@@ -327,7 +275,13 @@ def recuperer_mesures(sensor_id, headers, debut, fin):
 
         params["page"] += 1
 
-    return mesures
+    def cle_date(mesure):
+        try:
+            return datetime.fromisoformat(mesure["period"]["datetimeTo"]["utc"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            return float("-inf")
+
+    return sorted(mesures, key=cle_date)
 
 
 
@@ -354,8 +308,6 @@ def mode_api(args, producteur, topic_mesures, topic_rejets):
     # eviter de republier les memes mesures pendant l'execution
     deja_envoyees = set()
 
-    premier_cycle = True
-
     print("\n===== MODE API OPENAQ =====")
     print("Capteurs :", sensor_ids)
     print("Intervalle :", args.interval, "secondes")
@@ -364,17 +316,17 @@ def mode_api(args, producteur, topic_mesures, topic_rejets):
 
         fin = datetime.now(timezone.utc)
 
-        if premier_cycle:
-            debut = fin - timedelta(hours=args.lookback_hours)
-        else:
-            # Chevauchement d'une heure pour récupérer
-            # les éventuelles mesures publiées en retard
-            debut = fin - timedelta(hours=1)
+        # Meme fenetre a chaque cycle : les publications tardives sont retrouvees.
+        debut = fin - timedelta(hours=args.lookback_hours)
+        # Les timestamps deja envoyes sont oublies quand ils sortent de la fenetre.
+        deja_envoyees = {identifiant for identifiant in deja_envoyees
+                         if identifiant[1] >= debut}
 
         print("\nNouveau cycle API")
         print("Début :", debut)
         print("Fin :", fin)
 
+        erreurs_api = 0
         for sensor_id in sensor_ids:
 
             try:
@@ -394,10 +346,12 @@ def mode_api(args, producteur, topic_mesures, topic_rejets):
                             "api"
                         )
 
-                        identifiant = (
-                            sensor_id,
-                            message["timestamp_utc"]
+                        horodatage = datetime.fromisoformat(
+                            message["timestamp_utc"].replace("Z", "+00:00")
                         )
+                        if horodatage.tzinfo is None:
+                            raise ValueError("Fuseau horaire manquant")
+                        identifiant = (sensor_id, horodatage.astimezone(timezone.utc))
 
                         if identifiant in deja_envoyees:
                             continue
@@ -432,16 +386,16 @@ def mode_api(args, producteur, topic_mesures, topic_rejets):
                 producteur.flush()
 
             except requests.exceptions.RequestException as erreur:
-
+                erreurs_api += 1
                 print(
                     f"Erreur API pour le capteur {sensor_id} : {erreur}"
                 )
 
-        premier_cycle = False
-
         print("\nCycle API terminé.")
 
         if args.once:
+            if erreurs_api:
+                raise RuntimeError(f"Echec de collecte pour {erreurs_api} capteur(s)")
             break
 
         print(
@@ -477,7 +431,7 @@ def main():
     analyseur.add_argument(
         "--delay",
         type=float,
-        default=0.05
+        default=0.0
     )
 
     analyseur.add_argument(
@@ -496,8 +450,8 @@ def main():
     analyseur.add_argument(
         "--lookback-hours",
         type=int,
-        default=24,
-        help="Historique récupéré au premier cycle"
+        default=336,
+        help="Fenetre de collecte glissante en heures"
     )
 
     analyseur.add_argument(
@@ -510,6 +464,9 @@ def main():
 
     if args.interval <= 0 or args.lookback_hours <= 0:
         raise ValueError("Les intervalles doivent être positifs")
+
+    if args.delay < 0:
+        raise ValueError("--delay doit etre positif ou nul")
 
     if args.limit < 0:
         raise ValueError("--limit doit être positif ou nul")

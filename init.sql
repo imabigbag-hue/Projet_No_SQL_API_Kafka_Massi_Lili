@@ -23,3 +23,12 @@ CREATE TABLE IF NOT EXISTS suivi_batch (
     sensor_id INTEGER PRIMARY KEY,
     dernier_horodatage TIMESTAMPTZ NOT NULL
 );
+
+-- Les fichiers immuables deja importes ne sont plus retraites.
+CREATE TABLE IF NOT EXISTS fichiers_batch (
+    sensor_id INTEGER NOT NULL,
+    empreinte TEXT NOT NULL,
+    nom_fichier TEXT NOT NULL,
+    traite_le TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (sensor_id, empreinte)
+);

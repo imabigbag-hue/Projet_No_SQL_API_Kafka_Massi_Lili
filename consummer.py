@@ -1,7 +1,6 @@
-﻿
+
 import hashlib
 import json
-import math
 import os
 import signal
 from datetime import datetime, timezone
@@ -12,14 +11,8 @@ import redis
 from dotenv import load_dotenv
 from kafka import KafkaConsumer, KafkaProducer
 from psycopg2.extras import Json
+from validation import STATIONS, nettoyer
 
-
-STATIONS = {
-    7941: "Roubaix",
-    7944: "Roubaix",
-    13931342: "Wattignies",
-    13931336: "Wattignies",
-}
 
 running = True
 
@@ -61,97 +54,20 @@ def creer_client_redis():
 # 3. NORMALISATION DES UNITES
 # --------------------------------------------------
 
-def normaliser_unite(unite):
-    if not isinstance(unite, str):
-        return None
-
-    unite = (
-        unite.strip()
-        .replace("μ", "µ")
-        .replace("Â", "")
-    )
-
-    if unite in ("mg/m3", "mg/m³"):
-        return "mg/m³"
-
-    if unite in ("µg/m3", "ug/m3", "µg/m³", "ug/m³"):
-        return "µg/m³"
-
-    return None
-
-
-# --------------------------------------------------
-# 4. VALIDATION D'UNE MESURE
-# --------------------------------------------------
-
-def nettoyer_message(message):
+def nettoyer_message(message, sensor_id=None):
     if not isinstance(message, dict):
-        raise ValueError("Le message doit être un objet JSON")
-
+        raise ValueError("Le message doit etre un objet JSON")
     raw = message.get("raw")
     if not isinstance(raw, dict):
         raw = message
-
-    valeur_brute = raw.get("value")
-
-    if isinstance(valeur_brute, bool) or valeur_brute is None:
-        raise ValueError("Valeur manquante ou invalide")
-
-    try:
-        valeur = float(valeur_brute)
-    except (TypeError, ValueError):
-        raise ValueError("Valeur non numérique")
-
-    if not math.isfinite(valeur) or valeur < 0:
-        raise ValueError("Valeur négative ou non finie")
-
-    parametre = raw.get("parameter")
-    if not isinstance(parametre, dict):
-        parametre = {}
-
-    polluant = parametre.get("name") or message.get("parameter")
-
-    if polluant not in ("pm10", "pm25"):
-        raise ValueError("Polluant non reconnu")
-
-    unite_brute = parametre.get("units") or message.get("units")
-    unite = normaliser_unite(unite_brute)
-
-    if unite is None:
-        raise ValueError("Unité non reconnue")
-
-    if unite == "mg/m³":
-        valeur *= 1000
-
-    periode = raw.get("period")
-    if not isinstance(periode, dict):
-        periode = {}
-
-    datetime_to = periode.get("datetimeTo")
-    if not isinstance(datetime_to, dict):
-        datetime_to = {}
-
-    date_str = datetime_to.get("utc") or message.get("timestamp_utc")
-
-    if not date_str:
-        raise ValueError("Horodatage manquant")
-
-    try:
-        horodatage = datetime.fromisoformat(
-            str(date_str).replace("Z", "+00:00")
-        )
-    except ValueError:
-        raise ValueError("Format de date invalide")
-
-    if horodatage.tzinfo is None:
-        raise ValueError("Fuseau horaire manquant")
-
-    horodatage = horodatage.astimezone(timezone.utc)
-
-    if horodatage > datetime.now(timezone.utc):
-        raise ValueError("Date dans le futur")
-
-    return horodatage, polluant, valeur, "µg/m³"
+    # Le format OpenAQ brut est prioritaire. Accepte aussi le format plat Kafka.
+    if isinstance(raw.get("parameter"), dict):
+        return nettoyer(raw, sensor_id)
+    return nettoyer({
+        "value": raw.get("value"),
+        "parameter": {"name": message.get("parameter"), "units": message.get("units")},
+        "period": {"datetimeTo": {"utc": message.get("timestamp_utc")}},
+    }, sensor_id)
 
 
 # --------------------------------------------------
@@ -255,8 +171,15 @@ def enregistrer_mesure(
 
         inseree = curseur.rowcount == 1
 
+        # Redis doit refleter la version effectivement conservee en SQL,
+        # meme si une mesure du meme identifiant est rejouee avec une autre valeur.
+        curseur.execute("""
+            SELECT station, horodatage, polluant, valeur, unite
+            FROM mesures WHERE sensor_id = %s AND horodatage = %s
+        """, (sensor_id, horodatage))
+        mesure = curseur.fetchone()
     connexion.commit()
-    return inseree
+    return inseree, mesure
 
 
 # --------------------------------------------------
@@ -266,30 +189,38 @@ def enregistrer_mesure(
 REDIS_SCRIPT = """
 local latest_key = KEYS[1]
 local recent_key = KEYS[2]
-
 local encoded = ARGV[1]
 local timestamp = ARGV[2]
 
--- Mettre a jour la derniere mesure seulement
--- si elle est plus recente que celle deja stockee.
 local current = redis.call("GET", latest_key)
-
 if not current then
     redis.call("SET", latest_key, encoded)
 else
     local ok, data = pcall(cjson.decode, current)
-
-    if not ok or not data.horodatage
+    if not ok or type(data) ~= "table" or not data.horodatage
+       or type(data.horodatage) ~= "string"
        or timestamp >= data.horodatage then
         redis.call("SET", latest_key, encoded)
     end
 end
 
--- Eviter les doublons lors d'une relecture Kafka.
-redis.call("LREM", recent_key, 0, encoded)
-redis.call("LPUSH", recent_key, encoded)
-redis.call("LTRIM", recent_key, 0, 49)
-
+-- Un capteur : un seul enregistrement par horodatage, meme si la source change.
+-- On conserve les 50 dates les plus recentes, dans l'ordre chronologique inverse.
+local entries = {{ts = timestamp, raw = encoded}}
+local seen = {[timestamp] = true}
+for _, raw in ipairs(redis.call("LRANGE", recent_key, 0, -1)) do
+    local ok, data = pcall(cjson.decode, raw)
+    if ok and type(data) == "table" and type(data.horodatage) == "string"
+       and not seen[data.horodatage] then
+        seen[data.horodatage] = true
+        entries[#entries + 1] = {ts = data.horodatage, raw = raw}
+    end
+end
+table.sort(entries, function(a, b) return a.ts > b.ts end)
+redis.call("DEL", recent_key)
+for i = 1, math.min(50, #entries) do
+    redis.call("RPUSH", recent_key, entries[i].raw)
+end
 return 1
 """
 
@@ -302,16 +233,14 @@ def mettre_a_jour_redis(
     polluant,
     valeur,
     unite,
-    source,
 ):
     snapshot = {
         "sensor_id": sensor_id,
         "station": station,
-        "horodatage": horodatage.isoformat(),
+        "horodatage": horodatage.astimezone(timezone.utc).isoformat(),
         "polluant": polluant,
         "valeur": valeur,
         "unite": unite,
-        "source": source,
     }
 
     encoded = json.dumps(
@@ -329,7 +258,7 @@ def mettre_a_jour_redis(
         latest_key,
         recent_key,
         encoded,
-        horodatage.isoformat(),
+        horodatage.astimezone(timezone.utc).isoformat(),
     )
 
 
@@ -350,9 +279,9 @@ def traiter_message(
     try:
         # Décodage JSON effectué ici pour pouvoir
         # traiter aussi les messages JSON mal formés.
-        message = json.loads(
-            message_kafka.value.decode("utf-8")
-        )
+        if message_kafka.value is None:
+            raise ValueError("Message Kafka vide")
+        message = json.loads(message_kafka.value.decode("utf-8"))
 
         sensor_id = extraire_sensor_id(
             message,
@@ -360,15 +289,19 @@ def traiter_message(
         )
 
         if sensor_id not in STATIONS:
+            if not -(2**31) <= sensor_id < 2**31:
+                sensor_id = 0
             raise ValueError("Capteur non reconnu")
+        if message_kafka.key != str(sensor_id).encode("utf-8"):
+            raise ValueError("Cle Kafka incompatible avec le capteur")
 
         horodatage, polluant, valeur, unite = nettoyer_message(
-            message
+            message, sensor_id
         )
 
         station = STATIONS[sensor_id]
 
-        inseree = enregistrer_mesure(
+        inseree, mesure_sql = enregistrer_mesure(
             connexion,
             sensor_id,
             station,
@@ -378,22 +311,7 @@ def traiter_message(
             unite,
         )
 
-        source = (
-            message.get("source", "kafka")
-            if isinstance(message, dict)
-            else "kafka"
-        )
-
-        mettre_a_jour_redis(
-            client_redis,
-            sensor_id,
-            station,
-            horodatage,
-            polluant,
-            valeur,
-            unite,
-            str(source),
-        )
+        mettre_a_jour_redis(client_redis, sensor_id, *mesure_sql)
 
         return "inseree" if inseree else "doublon"
 
@@ -405,13 +323,21 @@ def traiter_message(
         # Conserver le contenu reçu même si le JSON est invalide.
         if message is None:
             contenu = {
-                "message_brut": message_kafka.value.decode(
+                "message_brut": (message_kafka.value or b"").decode(
                     "utf-8",
                     errors="replace",
                 )
             }
         else:
             contenu = message
+
+        try:
+            serialise = json.dumps(contenu, ensure_ascii=False, allow_nan=False)
+            if "\\u0000" in serialise:
+                raise ValueError("Octet nul")
+            serialise.encode("utf-8")
+        except (ValueError, UnicodeError):
+            contenu = {"message_brut": repr(message_kafka.value)}
 
         enregistrer_rejet(
             connexion,

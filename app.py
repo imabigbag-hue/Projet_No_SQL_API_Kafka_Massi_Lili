@@ -1,7 +1,7 @@
 
 import json
 import os
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 
 import pandas as pd
 import psycopg2
@@ -21,14 +21,6 @@ st.set_page_config(
     page_icon="🌍",
     layout="wide"
 )
-
-STATIONS = {
-    7941: "Roubaix - PM10",
-    7944: "Roubaix - PM2.5",
-    13931342: "Wattignies - PM10",
-    13931336: "Wattignies - PM2.5",
-}
-
 
 # --------------------------------------------------
 # 2. Connexion à PostgreSQL
@@ -80,19 +72,19 @@ def recuperer_historique(date_debut, date_fin, station, polluant):
         """
 
         parametres = [
-            datetime.combine(date_debut, time.min),
-            datetime.combine(date_fin + timedelta(days=1), time.min)
+            datetime.combine(date_debut, time.min, tzinfo=timezone.utc),
+            datetime.combine(date_fin + timedelta(days=1), time.min, tzinfo=timezone.utc)
         ]
 
         if station != "Toutes":
-            requete += " AND sensor_id = %s"
-            parametres.append(int(station))
+            requete += " AND station = %s"
+            parametres.append(station)
 
         if polluant != "Tous":
             requete += " AND polluant = %s"
             parametres.append(polluant)
 
-        requete += " ORDER BY horodatage DESC LIMIT 5000"
+        requete += " ORDER BY horodatage DESC"
 
         with connexion.cursor() as curseur:
             curseur.execute(requete, parametres)
@@ -101,6 +93,19 @@ def recuperer_historique(date_debut, date_fin, station, polluant):
 
         return pd.DataFrame(lignes, columns=colonnes)
 
+    finally:
+        connexion.close()
+
+
+def bornes_historique():
+    connexion = connexion_postgres()
+    try:
+        with connexion.cursor() as curseur:
+            curseur.execute("SELECT MIN(horodatage), MAX(horodatage) FROM mesures")
+            debut, fin = curseur.fetchone()
+        if debut is not None and fin is not None:
+            return debut.astimezone(timezone.utc).date(), fin.astimezone(timezone.utc).date()
+        return None
     finally:
         connexion.close()
 
@@ -147,33 +152,26 @@ onglet_historique, onglet_temps_reel = st.tabs(
 with onglet_historique:
     st.header("Historique des mesures")
 
+    try:
+        bornes = bornes_historique()
+    except psycopg2.Error:
+        bornes = None
+    if bornes:
+        debut_disponible, fin_disponible = bornes
+        debut_defaut = max(debut_disponible, fin_disponible - timedelta(days=31))
+        fin_defaut = fin_disponible
+        st.caption(f"Donnees disponibles du {debut_disponible} au {fin_disponible} (UTC)")
+    else:
+        fin_defaut = datetime.now(timezone.utc).date()
+        debut_defaut = fin_defaut - timedelta(days=30)
+
     colonne1, colonne2 = st.columns(2)
-
     with colonne1:
-        date_debut = st.date_input(
-            "Date de début",
-            value=date.today() - timedelta(days=30)
-        )
-
+        date_debut = st.date_input("Date de debut (UTC)", value=debut_defaut)
     with colonne2:
-        date_fin = st.date_input(
-            "Date de fin",
-            value=date.today()
-        )
+        date_fin = st.date_input("Date de fin (UTC)", value=fin_defaut)
 
-    choix_stations = {
-        "Toutes": "Toutes",
-        "7941": "Roubaix - PM10",
-        "7944": "Roubaix - PM2.5",
-        "13931342": "Wattignies - PM10",
-        "13931336": "Wattignies - PM2.5"
-    }
-
-    station_selection = st.selectbox(
-        "Station",
-        options=list(choix_stations.keys()),
-        format_func=lambda choix: choix_stations[choix]
-    )
+    station_selection = st.selectbox("Station", ["Toutes", "Roubaix", "Wattignies"])
 
     polluant_selection = st.selectbox(
         "Polluant",
@@ -194,30 +192,18 @@ with onglet_historique:
             if df.empty:
                 st.info("Aucune mesure trouvée pour ces filtres.")
             else:
-                col1, col2, col3 = st.columns(3)
-
-                col1.metric("Nombre de mesures", len(df))
-                col2.metric(
-                    "Valeur moyenne",
-                    f"{df['valeur'].mean():.2f} µg/m³"
-                )
-                col3.metric(
-                    "Valeur maximale",
-                    f"{df['valeur'].max():.2f} µg/m³"
-                )
+                st.metric("Nombre de mesures", len(df))
+                for polluant, groupe in df.groupby("polluant"):
+                    col1, col2 = st.columns(2)
+                    col1.metric(f"{polluant} - moyenne", f"{groupe['valeur'].mean():.2f} µg/m³")
+                    col2.metric(f"{polluant} - maximum", f"{groupe['valeur'].max():.2f} µg/m³")
 
                 st.subheader("Évolution des mesures")
-
                 graphique = df.copy()
-                graphique["horodatage"] = pd.to_datetime(
-                    graphique["horodatage"]
-                )
-
+                graphique["horodatage"] = pd.to_datetime(graphique["horodatage"], utc=True)
+                graphique["capteur"] = graphique["station"] + " - " + graphique["polluant"]
                 graphique = graphique.sort_values("horodatage")
-
-                st.line_chart(
-                    graphique.set_index("horodatage")["valeur"]
-                )
+                st.line_chart(graphique, x="horodatage", y="valeur", color="capteur")
 
                 st.subheader("Données détaillées")
                 st.dataframe(
@@ -236,6 +222,7 @@ with onglet_historique:
 
 with onglet_temps_reel:
     st.header("Dernières mesures reçues")
+    st.caption("Les horodatages correspondent aux mesures sources, pas à l’heure du rejeu. En simulation, les données sont historiques.")
 
     if st.button("🔄 Actualiser les données Redis"):
         st.rerun()

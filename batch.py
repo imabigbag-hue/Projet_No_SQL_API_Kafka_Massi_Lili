@@ -6,11 +6,16 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-if os.getenv("BATCH_MODE") == "simulation":
+mode = os.getenv("BATCH_MODE", "simulation")
+if mode not in ("simulation", "live"):
+    raise ValueError("BATCH_MODE doit etre simulation ou live")
+
+if mode == "simulation":
 
     print("Mode simulation", flush=True)
 
     os.environ["RAW_DIR"] = "data/simulation"
+    os.environ["BATCH_MODE"] = "simulation"
 
 else:
 

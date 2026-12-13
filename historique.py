@@ -1,19 +1,20 @@
 import os
-import requests
 import json
 import psycopg2
 
 from dotenv import load_dotenv
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from api_client import requete_api
 
 load_dotenv()
 
 API = "https://api.openaq.org/v3"
 
-headers = {
-    "X-API-Key": os.environ["OPENAQ_API_KEY"]
-}
+if not os.getenv("OPENAQ_API_KEY"):
+    raise ValueError("OPENAQ_API_KEY manquante")
+
+headers = {"X-API-Key": os.environ["OPENAQ_API_KEY"]}
 
 capteurs = [
     int(i) for i in os.environ["SENSOR_IDS"].split(",")
@@ -44,13 +45,7 @@ for sensor_id in capteurs:
 
     url = f"{API}/sensors/{sensor_id}"
 
-    response = requests.get(
-        url, headers=headers, timeout=30
-    )
-
-    response.raise_for_status()
-
-    capteur = response.json()["results"][0]
+    capteur = requete_api(url, headers, timeout=30)["results"][0]
 
     derniere = datetime.fromisoformat(
         capteur["datetimeLast"]["utc"].replace("Z", "+00:00")
@@ -88,16 +83,10 @@ for sensor_id in capteurs:
 
     while True:
 
-        response = requests.get(
+        resultats = requete_api(
             f"{API}/sensors/{sensor_id}/measurements",
-            headers=headers,
-            params=params,
-            timeout=60
-        )
-
-        response.raise_for_status()
-
-        resultats = response.json()["results"]
+            headers, params
+        )["results"]
 
         mesures.extend(resultats)
 
@@ -117,12 +106,16 @@ for sensor_id in capteurs:
 
     chemin = f"data/raw/capteur_{sensor_id}_{date_collecte}.jsonl"
 
-    with open(chemin, "w", encoding="utf-8") as fichier:
+    # Ecriture atomique : un fichier incomplet ne sera jamais charge.
+    temporaire = Path(chemin + ".tmp")
+    with temporaire.open("w", encoding="utf-8") as fichier:
 
         for mesure in mesures:
             fichier.write(
                 json.dumps(mesure, ensure_ascii=False) + "\n"
             )
+
+    temporaire.replace(chemin)
 
     print("Nombre total de mesures :", len(mesures))
     print("Fichier enregistre :", chemin)

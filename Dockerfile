@@ -1,4 +1,3 @@
-
 FROM python:3.13-slim
 
 WORKDIR /app
@@ -12,6 +11,8 @@ COPY historique.py .
 COPY chargement.py .
 COPY batch.py .
 COPY init.sql .
+COPY validation.py .
+COPY api_client.py .
 
 
 COPY producer.py .
